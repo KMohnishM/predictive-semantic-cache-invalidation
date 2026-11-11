@@ -6,7 +6,7 @@ import argparse
 import logging
 from dataclasses import replace
 from pathlib import Path
-from typing import Optional
+from typing import Optional, List
 
 from .types import BenchmarkConfig
 
@@ -41,7 +41,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-commits", type=int, default=10)
     parser.add_argument("--commit-stride", type=int, default=1)
     parser.add_argument("--sampling-mode", choices=["adjacent", "stride", "manual"], default="adjacent")
-    # Phase 1.3: default changed from "synthetic" to "hybrid"
     parser.add_argument(
         "--query-mode",
         choices=["synthetic", "curated", "hybrid"],
@@ -49,7 +48,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Query generation mode: synthetic (auto-generated), curated (hand-authored), "
              "or hybrid (curated + synthetic supplement). Default: hybrid",
     )
-    # Phase 4.2: default curated path registered
     parser.add_argument(
         "--curated-queries-path",
         default="src/benchmarking/data/curated_queries.json",
@@ -71,7 +69,6 @@ def build_parser() -> argparse.ArgumentParser:
              "and saturation check (default: 5)",
     )
     parser.add_argument("--max-queries-per-entity", type=int, default=2)
-    # Phase 2.4: predictive_ml and fixed_hop in default strategies
     parser.add_argument(
         "--strategies",
         default="changed_only,fixed_hop,predictive_ml,full_reindex",
@@ -120,21 +117,18 @@ def build_parser() -> argparse.ArgumentParser:
         help='Path to trained DriftPredictor .pkl model artifact for dynamic inference, '
              'or "latest" for the newest results/*/drift_predictor.pkl',
     )
-    # Phase 2.3: hop depth for fixed_hop
     parser.add_argument(
         "--hop-k",
         type=int,
         default=2,
         help="Hop depth for fixed_hop strategy (default: 2)",
     )
-    # Phase 2.3: score threshold for predictive_ml
     parser.add_argument(
         "--ml-threshold",
         type=float,
         default=None,
         help="Probability threshold for predictive_ml (default: the threshold chosen at training time)",
     )
-    # Phase 3.3: multi-seed aggregation
     parser.add_argument(
         "--n-seeds",
         type=int,
@@ -152,18 +146,17 @@ def build_parser() -> argparse.ArgumentParser:
         default=0,
         help="End the sampled commit window this many commits before HEAD (default: 0)",
     )
+    parser.add_argument(
+        "--languages",
+        nargs="+",
+        default=None,
+        help="Target languages to benchmark (e.g. python typescript go java). Defaults to auto-detection.",
+    )
     return parser
 
 
 def parse_top_k_values(raw_value: str) -> list[int]:
-    """Parse comma-separated top-K values string into sorted integer list.
-
-    Args:
-        raw_value: Comma-separated string or list of values.
-
-    Returns:
-        Sorted list of unique integer K cutoffs.
-    """
+    """Parse comma-separated top-K values string into sorted integer list."""
     if isinstance(raw_value, list):
         return sorted({int(value) for value in raw_value})
     values = [item.strip() for item in raw_value.split(",") if item.strip()]
@@ -171,14 +164,7 @@ def parse_top_k_values(raw_value: str) -> list[int]:
 
 
 def parse_strategies(raw_value: str) -> list[str]:
-    """Parse comma-separated strategy names string into ordered list.
-
-    Args:
-        raw_value: Comma-separated string or list of strategy names.
-
-    Returns:
-        List of unique strategy names.
-    """
+    """Parse comma-separated strategy names string into ordered list."""
     if isinstance(raw_value, list):
         return raw_value
     strategies = [item.strip() for item in raw_value.split(",") if item.strip()]
@@ -186,14 +172,7 @@ def parse_strategies(raw_value: str) -> list[str]:
 
 
 def build_config(args: argparse.Namespace) -> BenchmarkConfig:
-    """Build BenchmarkConfig instance from parsed CLI arguments.
-
-    Args:
-        args: Parsed argparse.Namespace object.
-
-    Returns:
-        Constructed BenchmarkConfig object.
-    """
+    """Build BenchmarkConfig instance from parsed CLI arguments."""
     repo_path = str(Path(args.repo_path).resolve())
     output_dir = str(Path(args.output_dir).resolve())
     raw_strategies = getattr(args, "strategies", "changed_only,fixed_hop,predictive_ml,full_reindex")
@@ -208,6 +187,7 @@ def build_config(args: argparse.Namespace) -> BenchmarkConfig:
     history_offset = getattr(args, "history_offset", 0)
     ref = getattr(args, "ref", "HEAD")
     context_chunking = getattr(args, "context_chunking", True)
+    languages = getattr(args, "languages", None)
     return BenchmarkConfig(
         repo_url=args.repo_url,
         repo_path=repo_path,
@@ -237,11 +217,12 @@ def build_config(args: argparse.Namespace) -> BenchmarkConfig:
         history_offset=history_offset,
         ref=ref,
         context_chunking=context_chunking,
+        languages=languages,
     )
 
 
 def _explicit_cli_dests(parser: argparse.ArgumentParser, argv: Optional[list[str]] = None) -> set:
-    """Destinations the user actually passed on the command line (even if equal to the default)."""
+    """Destinations the user actually passed on the command line."""
     import copy
     probe = copy.deepcopy(parser)
     for action in probe._actions:
@@ -251,19 +232,10 @@ def _explicit_cli_dests(parser: argparse.ArgumentParser, argv: Optional[list[str
 
 
 def load_config(argv: Optional[list[str]] = None) -> BenchmarkConfig:
-    """Load benchmark configuration by merging CLI flags and JSON config file if present.
-
-    Args:
-        argv: Command-line arguments list or None to use sys.argv.
-
-    Returns:
-        Constructed BenchmarkConfig instance.
-    """
+    """Load benchmark configuration by merging CLI flags and JSON config file if present."""
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    # JSON config: explicit --config, else benchmark_settings.json if present.
-    # CLI overrides JSON.
     if args.config:
         config_path = Path(args.config)
         if not config_path.exists():
@@ -321,7 +293,7 @@ def load_config(argv: Optional[list[str]] = None) -> BenchmarkConfig:
             if not hasattr(args, key):
                 logger.warning(f"Ignoring unknown key {key!r} in {config_path}")
                 continue
-            if key not in explicit:  # CLI flags always win over the JSON file
+            if key not in explicit:
                 setattr(args, key, value)
     else:
         logger.info(f"No --config given and no {DEFAULT_CONFIG_FILENAME} found; using CLI defaults.")

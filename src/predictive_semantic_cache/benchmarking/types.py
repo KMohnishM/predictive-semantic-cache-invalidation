@@ -133,6 +133,8 @@ class BenchmarkConfig:
     history_offset: int = 0
     # Git ref the sampled window ends at (pin to a commit for reproducible runs)
     ref: str = "HEAD"
+    # Target languages for multi-language repositories (None -> auto-detect)
+    languages: Optional[List[str]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert BenchmarkConfig to dictionary."""

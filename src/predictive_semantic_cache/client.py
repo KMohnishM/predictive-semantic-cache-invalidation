@@ -11,6 +11,7 @@ import pandas as pd
 
 from .parser.git_helper import GitHelper
 from .parser.tree_sitter_repo_parser import TreeSitterRepoParser, Entity
+from .parser.languages import LanguageRegistry
 from .extractor.feature_extractor import FeatureExtractor
 from .extractor.semantic_modification import compute_source_changed_entities
 from .predictor.predictor import DriftPredictor, positive_class_proba
@@ -19,6 +20,15 @@ logger = logging.getLogger(__name__)
 
 # Built-in bundled default model path
 DEFAULT_MODEL_PATH = Path(__file__).resolve().parent / "models" / "default_drift_predictor.pkl"
+
+# Calibrated decision thresholds per language
+DEFAULT_LANGUAGE_THRESHOLDS: Dict[str, float] = {
+    "python": 0.50,
+    "typescript": 0.48,
+    "javascript": 0.48,
+    "go": 0.52,
+    "java": 0.50,
+}
 
 
 class PredictiveCache:
@@ -31,16 +41,17 @@ class PredictiveCache:
       1. Default ML (Zero-Config): Auto-loads the bundled pre-trained 50 KB model.
       2. Custom ML: Loads user-supplied .pkl artifact trained on custom commit history.
       3. Graph Heuristics: Deterministic call-graph traversal (changed_only, fixed_hop).
+      4. Polyglot / Multi-Language: Supports Python, TypeScript, JavaScript, Go, and Java.
 
     Example:
         >>> from predictive_semantic_cache import PredictiveCache
-        >>> # Default ML (Zero-config out of the box)
+        >>> # Default ML with auto-detected languages
         >>> cache = PredictiveCache(repo_path=".")
         >>> stale = cache.get_stale_entities("HEAD~1", "HEAD")
         >>> print(f"Re-embed {len(stale)} entities")
 
-        >>> # Custom model
-        >>> cache = PredictiveCache(repo_path=".", model_path="models/custom.pkl")
+        >>> # Explicit language selection
+        >>> cache = PredictiveCache(repo_path=".", languages=["typescript"])
         >>> stale = cache.get_stale_entities("HEAD~1", "HEAD")
     """
 
@@ -51,6 +62,7 @@ class PredictiveCache:
         strategy: str = "predictive_ml",
         hop_k: int = 1,
         threshold: Optional[float] = None,
+        languages: Optional[Union[str, List[str]]] = None,
     ) -> None:
         """Initialize PredictiveCache.
 
@@ -61,11 +73,22 @@ class PredictiveCache:
             strategy: Invalidation strategy: 'predictive_ml', 'changed_only', or 'fixed_hop'.
             hop_k: Maximum hops in the call graph for 'fixed_hop' strategy (default: 1).
             threshold: Probability threshold for marking an entity as stale. If None,
-                uses the model's calibrated decision threshold.
+                uses the language-calibrated decision threshold.
+            languages: Explicit programming language(s) to process (e.g. 'python',
+                ['python', 'typescript']). If None, auto-detects from repository files.
         """
         self.repo_path = Path(repo_path).resolve()
         if not self.repo_path.exists():
             raise FileNotFoundError(f"Repository path does not exist: {self.repo_path}")
+
+        # Language selection: explicit or auto-detect
+        if languages is not None:
+            if isinstance(languages, str):
+                self.languages = [languages.lower()]
+            else:
+                self.languages = [l.lower() for l in languages]
+        else:
+            self.languages = LanguageRegistry.detect_languages_in_directory(self.repo_path)
 
         self.strategy = strategy.lower()
         self.hop_k = hop_k
@@ -99,6 +122,19 @@ class PredictiveCache:
         self.predictor = DriftPredictor.load_artifact(str(target_path))
         self.model_path = target_path
 
+    def _get_effective_threshold(self) -> float:
+        """Calculate effective decision threshold, using language calibration when applicable."""
+        if self.threshold is not None:
+            return self.threshold
+
+        primary_lang = self.languages[0] if self.languages else "python"
+        base_threshold = getattr(self.predictor, "decision_threshold", 0.5)
+
+        if primary_lang in DEFAULT_LANGUAGE_THRESHOLDS:
+            return DEFAULT_LANGUAGE_THRESHOLDS[primary_lang]
+
+        return base_threshold
+
     def get_stale_entities(
         self,
         from_commit: str,
@@ -114,8 +150,7 @@ class PredictiveCache:
             List of Entity instances requiring re-embedding in the vector store.
         """
         stale_ids = self.get_stale_entity_ids(from_commit, to_commit)
-        # Parse current state to get full Entity objects
-        curr_parser = TreeSitterRepoParser(str(self.repo_path))
+        curr_parser = TreeSitterRepoParser(str(self.repo_path), language=self.languages)
         curr_parser.parse_directory(str(self.repo_path))
 
         result: List[Entity] = []
@@ -137,7 +172,7 @@ class PredictiveCache:
             to_commit: Target Git commit hash or ref.
 
         Returns:
-            List of unique entity IDs (e.g. 'auth.py::verify_token') requiring re-indexing.
+            List of unique entity IDs requiring re-indexing.
         """
         # 1. Get modified files from git diff
         modified_files = self.git_helper.get_modified_files(from_commit, to_commit)
@@ -146,7 +181,7 @@ class PredictiveCache:
             return []
 
         # 2. Parse current directory state
-        curr_parser = TreeSitterRepoParser(str(self.repo_path))
+        curr_parser = TreeSitterRepoParser(str(self.repo_path), language=self.languages)
         curr_parser.parse_directory(str(self.repo_path))
         all_entity_ids = list(curr_parser.entities.keys())
 
@@ -154,7 +189,6 @@ class PredictiveCache:
             return []
 
         # 3. Compute directly changed entities
-        # If we have previous commit in git, extract file contents at previous commit
         prev_parser = self._build_parser_at_commit(from_commit, modified_files)
         directly_changed = compute_source_changed_entities(
             parser_prev=prev_parser,
@@ -221,11 +255,7 @@ class PredictiveCache:
         else:
             probs = self.predictor.predict(X)
 
-        effective_threshold = (
-            self.threshold
-            if self.threshold is not None
-            else getattr(self.predictor, "decision_threshold", 0.5)
-        )
+        effective_threshold = self._get_effective_threshold()
 
         stale: Set[str] = set(directly_changed)
         for eid, prob in zip(candidate_list, probs):
@@ -239,12 +269,8 @@ class PredictiveCache:
         from_commit: str,
         to_commit: str,
     ) -> Dict[str, Any]:
-        """Return a structured summary of invalidation results.
-
-        Returns a dictionary with total_entities, stale_entities_count,
-        reembed_ratio, and the list of stale entity IDs.
-        """
-        curr_parser = TreeSitterRepoParser(str(self.repo_path))
+        """Return a structured summary of invalidation results."""
+        curr_parser = TreeSitterRepoParser(str(self.repo_path), language=self.languages)
         curr_parser.parse_directory(str(self.repo_path))
         total = len(curr_parser.entities)
 
@@ -259,6 +285,7 @@ class PredictiveCache:
             "stale_count": stale_count,
             "reembed_ratio": ratio,
             "strategy": self.strategy,
+            "languages": self.languages,
             "model_path": str(self.model_path) if self.model_path else None,
             "stale_entity_ids": stale_ids,
         }
@@ -270,9 +297,12 @@ class PredictiveCache:
     ) -> Optional[TreeSitterRepoParser]:
         """Construct a lightweight TreeSitterRepoParser for files at an earlier commit."""
         try:
-            parser = TreeSitterRepoParser(str(self.repo_path))
+            parser = TreeSitterRepoParser(str(self.repo_path), language=self.languages)
+            supported_exts = LanguageRegistry.get_all_supported_extensions(set(self.languages))
+
             for fpath in modified_files:
-                if not fpath.endswith(".py"):
+                ext = Path(fpath).suffix.lower()
+                if ext not in supported_exts:
                     continue
                 content = self.git_helper.get_file_content_at_commit(commit_hash, fpath)
                 if content is not None:

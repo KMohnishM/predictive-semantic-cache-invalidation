@@ -2,11 +2,14 @@
 
 Provides:
 - CodeGraphNodeParser: Custom LlamaIndex NodeParser extracting AST entities and
-  embedding call-graph relationships (callers/callees) into node metadata.
+  embedding call-graph relationships (callers/callees) into node metadata across
+  multiple languages (Python, TypeScript, JavaScript, Go, Java).
 - PredictiveCacheFilter: Custom LlamaIndex TransformComponent acting as an ingestion
   filter that evaluates code nodes through the trained DriftPredictor ML model,
   routing only stale nodes for re-embedding while preserving fresh cached nodes.
 """
+
+from __future__ import annotations
 
 import os
 import sys
@@ -77,10 +80,16 @@ class CodeGraphNodeParser(BaseNodeParser):
     with call-graph callers/callees relationships attached as metadata.
     """
 
-    def __init__(self, repo_path: str, **kwargs):
+    def __init__(
+        self,
+        repo_path: str,
+        languages: Optional[Union[str, List[str]]] = None,
+        **kwargs
+    ):
         super().__init__(**kwargs)
         self.repo_path = os.path.abspath(repo_path)
-        self.repo_parser = TreeSitterRepoParser(self.repo_path)
+        self.languages = languages
+        self.repo_parser = TreeSitterRepoParser(self.repo_path, language=languages)
 
     def parse_repository(self) -> List[TextNode]:
         """Directly parses the repository and returns call-graph TextNodes."""
@@ -156,10 +165,6 @@ class PredictiveCacheFilter(TransformComponent):
     ):
         super().__init__(**kwargs)
         self.repo_parser = repo_parser
-        # Parser for the previously indexed commit. Required for the
-        # call-graph-context features (own_source_changed,
-        # context_stub_changed_count, modified_member_count); without it they
-        # are all 0 and recall drops (about 87% vs 100% on psf/black test pairs).
         self.previous_parser = previous_parser
         self.modified_entities = set(modified_entities or [])
         self.threshold = threshold
@@ -235,7 +240,6 @@ class PredictiveCacheFilter(TransformComponent):
         dirty_nodes: List[BaseNode] = []
         for node, prob in zip(nodes, probabilities):
             entity_id = getattr(node, "id_", None) or getattr(node, "id", "")
-            # Node is dirty if directly modified or predicted stale
             if entity_id in self.modified_entities or prob >= effective_threshold:
                 dirty_nodes.append(node)
 
@@ -255,12 +259,13 @@ def build_predictive_ingestion_pipeline(
     modified_entities: Optional[Set[str]] = None,
     threshold: Optional[float] = None,
     previous_parser: Optional[TreeSitterRepoParser] = None,
+    languages: Optional[Union[str, List[str]]] = None,
 ) -> Dict[str, Any]:
     """
     Constructs the pair of CodeGraphNodeParser and PredictiveCacheFilter
     configured for the specified repository.
     """
-    node_parser = CodeGraphNodeParser(repo_path=repo_path)
+    node_parser = CodeGraphNodeParser(repo_path=repo_path, languages=languages)
     cache_filter = PredictiveCacheFilter(
         predictor_or_path=predictor_or_path,
         repo_parser=node_parser.repo_parser,
