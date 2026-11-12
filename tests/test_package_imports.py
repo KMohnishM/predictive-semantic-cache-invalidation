@@ -6,7 +6,7 @@ import pytest
 def test_package_metadata():
     import predictive_semantic_cache as psc
     assert hasattr(psc, "__version__")
-    assert psc.__version__ == "0.1.0"
+    assert psc.__version__ == "0.2.1"
 
 
 def test_top_level_exports():
@@ -21,6 +21,7 @@ def test_top_level_exports():
     assert hasattr(psc, "CodeGraphNodeParser")
     assert hasattr(psc, "PredictiveCacheFilter")
     assert hasattr(psc, "build_predictive_ingestion_pipeline")
+    assert hasattr(psc, "SemanticCacheReporter")
 
 
 def test_submodule_imports():
@@ -34,6 +35,7 @@ def test_submodule_imports():
     )
     from predictive_semantic_cache.benchmarking.runner import main
     from predictive_semantic_cache.common.retrieval_metrics import rank_entities
+    from predictive_semantic_cache.ci.reporter import SemanticCacheReporter
 
     assert TreeSitterRepoParser is not None
     assert FeatureExtractor is not None
@@ -42,3 +44,4 @@ def test_submodule_imports():
     assert PredictiveCacheFilter is not None
     assert main is not None
     assert rank_entities is not None
+    assert SemanticCacheReporter is not None

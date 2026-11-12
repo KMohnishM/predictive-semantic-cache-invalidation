@@ -69,13 +69,14 @@ def _canonicalize_local_names(tree):
 
 def normalize_source(code: str) -> str:
     """AST-canonicalize source so cosmetic diffs and local renames compare equal."""
+    code_norm = code.replace("\r\n", "\n")
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(code_norm)
         tree = _canonicalize_local_names(tree)
         return ast.dump(tree, annotate_fields=False)
     except Exception:
         # Language-agnostic fallback: strip comments and collapse whitespace
-        code_clean = re.sub(r'/\*.*?\*/', '', code, flags=re.DOTALL)
+        code_clean = re.sub(r'/\*.*?\*/', '', code_norm, flags=re.DOTALL)
         code_clean = re.sub(r'//.*', '', code_clean)
         code_clean = re.sub(r'#.*', '', code_clean)
         return " ".join(code_clean.split())
@@ -139,6 +140,11 @@ def compute_source_changed_entities(
         if allowed is not None and entity.entity_id not in allowed:
             continue
         prev_entity = parser_prev.entities.get(entity.entity_id) if parser_prev else None
-        if prev_entity is None or prev_entity.source_code != entity.source_code:
+        if prev_entity is None:
             changed.add(entity.entity_id)
+        else:
+            prev_src = prev_entity.source_code.replace("\r\n", "\n")
+            curr_src = entity.source_code.replace("\r\n", "\n")
+            if prev_src != curr_src:
+                changed.add(entity.entity_id)
     return changed

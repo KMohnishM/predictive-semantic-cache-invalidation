@@ -39,6 +39,7 @@ The framework operates across three key phases:
 
 - **Tree-Sitter AST & Call-Graph Parser**: Multi-language parsing of classes, methods, functions, and call relationships across **Python**, **TypeScript**, **JavaScript**, **Go**, and **Java** without requiring full compiler environments.
 - **Automatic Language Detection & Registry**: Pluggable `LanguageRegistry` architecture with per-file adapter routing and unified cross-language dependency graphs.
+- **CI/CD Cost-Guard Reporting**: Dedicated `predictive-cache-report` CLI to measure cache retention rates, token savings, and generate formatted Markdown PR summaries.
 - **Graph & Evolution Feature Extraction**: Computes structural metrics (centrality, degree, depth), evolutionary stats (churn, diff size, modification frequency), and Graph Transition Descriptors (GTD).
 - **ML Drift Prediction**: Supports LightGBM, Random Forest, HistGradientBoosting, and ExtraTrees with recall-calibrated decision thresholds to ensure stale entities are never missed.
 - **Drop-in LlamaIndex Integration**: Custom `CodeGraphNodeParser` and `PredictiveCacheFilter` transformation components that fit directly into standard LlamaIndex ingestion pipelines.
@@ -128,7 +129,7 @@ cache = PredictiveCache(
 )
 stale_entities = cache.get_stale_entities("HEAD~1", "HEAD")
 ```
-*For complete instructions on extracting features and training your own model, see [examples/05_train_custom_model.py](examples/05_train_custom_model.py).*
+*For complete instructions on extracting features and training your own model, see [examples/05_train_custom_model.py](examples/05_train_custom_model.py) or [scripts/train_polyglot_model.py](scripts/train_polyglot_model.py).*
 
 ---
 
@@ -153,6 +154,23 @@ stale_nodes = pipeline["cache_filter"](nodes)
 # Only stale nodes proceed to embedding and vector store upsert!
 print(f"Total nodes: {len(nodes)} -> Re-embedding only: {len(stale_nodes)}")
 ```
+
+---
+
+## CI/CD Cost-Guard & PR Reporting CLI
+
+Generate instant semantic cache invalidation and token cost-savings reports on pull requests or git diffs:
+
+```bash
+predictive-cache-report --from main --to HEAD --format markdown --output pr_report.md
+```
+
+Or write directly to GitHub Actions Step Summary (`$GITHUB_STEP_SUMMARY`):
+```bash
+predictive-cache-report --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }} --format github_step_summary
+```
+
+A complete, ready-to-use GitHub Actions workflow is provided at [`.github/workflows/predictive_cache_pr.yml`](.github/workflows/predictive_cache_pr.yml).
 
 ---
 

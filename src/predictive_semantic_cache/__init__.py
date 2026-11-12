@@ -5,7 +5,7 @@ using AST & call-graph feature extraction and machine learning, selectively re-e
 only drifted entities while preserving fresh cache entries across multiple programming languages.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.1"
 
 from .client import PredictiveCache, DEFAULT_MODEL_PATH
 from .parser.tree_sitter_repo_parser import TreeSitterRepoParser, Entity
@@ -25,6 +25,7 @@ from .integrations.llama_index import (
     PredictiveCacheFilter,
     build_predictive_ingestion_pipeline,
 )
+from .ci.reporter import SemanticCacheReporter
 
 __all__ = [
     "__version__",
@@ -45,4 +46,5 @@ __all__ = [
     "CodeGraphNodeParser",
     "PredictiveCacheFilter",
     "build_predictive_ingestion_pipeline",
+    "SemanticCacheReporter",
 ]

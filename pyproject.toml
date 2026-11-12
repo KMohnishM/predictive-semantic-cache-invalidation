@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "predictive-semantic-cache-invalidation"
-version = "0.1.0"
+version = "0.2.1"
 description = "Predictive semantic cache invalidation for RAG and code search across Git revisions"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -97,6 +97,7 @@ Issues = "https://github.com/KMohnishM/predictive-semantic-cache-invalidation/is
 
 [project.scripts]
 predictive-cache-benchmark = "predictive_semantic_cache.benchmarking.cli:main"
+predictive-cache-report = "predictive_semantic_cache.ci.reporter:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
