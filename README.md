@@ -174,6 +174,50 @@ A complete, ready-to-use GitHub Actions workflow is provided at [`.github/workfl
 
 ---
 
+## Direct Vector Database Synchronization
+
+Instead of writing manual glue code to embed drifted entities, purge deleted functions, and update your vector database, synchronize your vector store in a single call:
+
+```python
+from predictive_semantic_cache import PredictiveCache
+from predictive_semantic_cache.connectors import ChromaConnector, QdrantConnector, InMemoryVectorConnector
+
+cache = PredictiveCache(repo_path=".")
+
+# 1. Connect to ChromaDB (or QdrantClient / InMemoryVectorConnector)
+connector = ChromaConnector(collection=my_chroma_collection)
+
+# 2. Sync from last known commit to HEAD (or specify from_commit / to_commit)
+result = cache.sync_vector_store(
+    connector=connector,
+    from_commit="HEAD~1",
+    to_commit="HEAD",
+    # embedder=my_embed_fn  # Optional: custom embedding function or model
+)
+
+print(f"Upserted drifted entities: {result.stale_upserted_count}")
+print(f"Purged deleted entities: {result.deleted_count}")
+print(f"Estimated token savings: {result.estimated_tokens_saved} tokens")
+```
+
+---
+
+## Pre-commit Hook Integration
+
+Keep developer vector stores fresh automatically on local commits or pushes with pre-commit:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/KMohnishM/predictive-semantic-cache-invalidation
+    rev: v0.2.1
+    hooks:
+      - id: predictive-cache-report
+        stages: [pre-push, post-commit]
+```
+
+---
+
 ## Examples & Tutorials
 
 Check out the [`examples/`](examples/) directory for complete, copy-pasteable workflows:

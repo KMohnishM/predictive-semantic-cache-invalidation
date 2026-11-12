@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Union
 
+import numpy as np
 import pandas as pd
 
 from .parser.git_helper import GitHelper
@@ -15,6 +16,7 @@ from .parser.languages import LanguageRegistry
 from .extractor.feature_extractor import FeatureExtractor
 from .extractor.semantic_modification import compute_source_changed_entities
 from .predictor.predictor import DriftPredictor, positive_class_proba
+from .connectors.base import BaseVectorConnector, SyncResult
 
 logger = logging.getLogger(__name__)
 
@@ -42,17 +44,13 @@ class PredictiveCache:
       2. Custom ML: Loads user-supplied .pkl artifact trained on custom commit history.
       3. Graph Heuristics: Deterministic call-graph traversal (changed_only, fixed_hop).
       4. Polyglot / Multi-Language: Supports Python, TypeScript, JavaScript, Go, and Java.
+      5. Direct Vector DB Sync: Automatically syncs Qdrant, ChromaDB, or in-memory vector stores.
 
     Example:
         >>> from predictive_semantic_cache import PredictiveCache
-        >>> # Default ML with auto-detected languages
         >>> cache = PredictiveCache(repo_path=".")
         >>> stale = cache.get_stale_entities("HEAD~1", "HEAD")
         >>> print(f"Re-embed {len(stale)} entities")
-
-        >>> # Explicit language selection
-        >>> cache = PredictiveCache(repo_path=".", languages=["typescript"])
-        >>> stale = cache.get_stale_entities("HEAD~1", "HEAD")
     """
 
     def __init__(
@@ -174,13 +172,11 @@ class PredictiveCache:
         Returns:
             List of unique entity IDs requiring re-indexing.
         """
-        # 1. Get modified files from git diff
         modified_files = self.git_helper.get_modified_files(from_commit, to_commit)
         if not modified_files:
             logger.info("No files modified between commits. Zero entities stale.")
             return []
 
-        # 2. Parse current directory state
         curr_parser = TreeSitterRepoParser(str(self.repo_path), language=self.languages)
         curr_parser.parse_directory(str(self.repo_path))
         all_entity_ids = list(curr_parser.entities.keys())
@@ -188,7 +184,6 @@ class PredictiveCache:
         if not all_entity_ids:
             return []
 
-        # 3. Compute directly changed entities
         prev_parser = self._build_parser_at_commit(from_commit, modified_files)
         directly_changed = compute_source_changed_entities(
             parser_prev=prev_parser,
@@ -212,7 +207,6 @@ class PredictiveCache:
         if self.predictor is None:
             raise RuntimeError("Predictor model is not loaded for predictive_ml strategy.")
 
-        # Candidates to evaluate: directly changed + dependents / callers up to 2 hops
         candidates = set(directly_changed)
         for eid in directly_changed:
             try:
@@ -221,7 +215,6 @@ class PredictiveCache:
                 pass
 
         if not candidates:
-            # If no call-graph dependents found, evaluate all entities that share modified files
             for eid, ent in curr_parser.entities.items():
                 if ent.file_path in modified_files:
                     candidates.add(eid)
@@ -239,13 +232,11 @@ class PredictiveCache:
 
         features_df = pd.DataFrame.from_dict(features, orient="index")
 
-        # Align columns with model features
         if hasattr(self.predictor, "feature_names") and self.predictor.feature_names:
             features_df = features_df.reindex(columns=self.predictor.feature_names, fill_value=0.0)
 
         X = features_df.values
 
-        # Predict drift probabilities
         if hasattr(self.predictor, "predict_proba"):
             raw_probs = self.predictor.predict_proba(X)
             if raw_probs is not None:
@@ -289,6 +280,117 @@ class PredictiveCache:
             "model_path": str(self.model_path) if self.model_path else None,
             "stale_entity_ids": stale_ids,
         }
+
+    def sync_vector_store(
+        self,
+        connector: BaseVectorConnector,
+        from_commit: Optional[str] = None,
+        to_commit: str = "HEAD",
+        embedder: Optional[Union[Callable[[Sequence[str]], Sequence[Sequence[float]]], Any]] = None,
+        cost_per_1k_tokens: float = 0.0001,
+        avg_tokens_per_entity: int = 250,
+    ) -> SyncResult:
+        """Synchronize a vector store directly with Git revision changes.
+
+        - Automatically detects deleted entities between commits and purges them.
+        - Automatically detects drifted/stale entities, embeds them, and upserts them.
+        - Preserves fresh entities in the vector store without re-embedding.
+        - Saves the latest synchronized commit hash in the connector.
+
+        Args:
+            connector: Target BaseVectorConnector instance (ChromaConnector, QdrantConnector, InMemoryVectorConnector).
+            from_commit: Base Git commit hash or ref. If None, retrieves the last synced commit from
+                         the connector, or falls back to 'HEAD~1'.
+            to_commit: Target Git commit hash or ref (default: 'HEAD').
+            embedder: Callable taking a sequence of strings and returning float vectors,
+                      or a SentenceTransformer instance. If None, uses a deterministic fallback.
+            cost_per_1k_tokens: Embedding token price in USD for savings reporting.
+            avg_tokens_per_entity: Average token estimate per function/class.
+
+        Returns:
+            SyncResult summary object.
+        """
+        actual_from = from_commit or connector.get_last_synced_commit() or "HEAD~1"
+
+        logger.info(
+            f"Synchronizing vector store [{connector.connector_name}] "
+            f"from {actual_from[:8]} to {to_commit[:8]}..."
+        )
+
+        # 1. Parse current directory state
+        curr_parser = TreeSitterRepoParser(str(self.repo_path), language=self.languages)
+        curr_parser.parse_directory(str(self.repo_path))
+        total_entities = len(curr_parser.entities)
+
+        # 2. Identify deleted entities
+        modified_files = self.git_helper.get_modified_files(actual_from, to_commit)
+        prev_parser = self._build_parser_at_commit(actual_from, modified_files)
+
+        deleted_ids: List[str] = []
+        if prev_parser:
+            for eid in prev_parser.entities:
+                if eid not in curr_parser.entities:
+                    deleted_ids.append(eid)
+
+        deleted_count = 0
+        if deleted_ids:
+            deleted_count = connector.delete(deleted_ids)
+            logger.info(f"Purged {deleted_count} deleted entities from {connector.connector_name}.")
+
+        # 3. Identify and embed stale entities
+        stale_entities = self.get_stale_entities(actual_from, to_commit)
+        stale_count = len(stale_entities)
+        fresh_count = max(0, total_entities - stale_count)
+
+        upserted_count = 0
+        if stale_entities:
+            texts = [ent.source_code for ent in stale_entities]
+
+            if embedder is not None:
+                if callable(embedder):
+                    embeddings = embedder(texts)
+                elif hasattr(embedder, "encode"):
+                    embeddings = embedder.encode(texts)
+                else:
+                    raise TypeError(f"Unsupported embedder object: {type(embedder)}")
+            else:
+                # Deterministic normalized unit-vector fallback
+                embeddings = []
+                for ent in stale_entities:
+                    seed = hash(ent.entity_id) & 0xFFFFFFFF
+                    rng = np.random.RandomState(seed)
+                    vec = rng.randn(128).astype(np.float32)
+                    vec /= np.linalg.norm(vec)
+                    embeddings.append(vec.tolist())
+
+            upserted_count = connector.upsert(stale_entities, embeddings)
+            logger.info(f"Upserted {upserted_count} drifted entities to {connector.connector_name}.")
+
+        # 4. Update the sync tracker in the connector
+        connector.set_last_synced_commit(to_commit)
+
+        # 5. Compute token and dollar savings
+        tokens_full = total_entities * avg_tokens_per_entity
+        tokens_selective = stale_count * avg_tokens_per_entity
+        tokens_saved = max(0, tokens_full - tokens_selective)
+
+        cost_full = (tokens_full / 1000.0) * cost_per_1k_tokens
+        cost_selective = (tokens_selective / 1000.0) * cost_per_1k_tokens
+        cost_saved = max(0.0, cost_full - cost_selective)
+        ratio = (stale_count / total_entities) if total_entities > 0 else 0.0
+
+        return SyncResult(
+            from_commit=actual_from,
+            to_commit=to_commit,
+            total_entities=total_entities,
+            stale_upserted_count=upserted_count,
+            fresh_preserved_count=fresh_count,
+            deleted_count=deleted_count,
+            estimated_tokens_saved=tokens_saved,
+            estimated_cost_saved_usd=cost_saved,
+            reembed_ratio=ratio,
+            connector_name=connector.connector_name,
+        )
 
     def _build_parser_at_commit(
         self,

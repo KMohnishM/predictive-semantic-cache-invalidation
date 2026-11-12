@@ -1,0 +1,8 @@
+- id: predictive-cache-report
+  name: Predictive Semantic Cache Cost-Guard
+  description: Automatically measures semantic drift across git diffs and prints token & cost savings.
+  entry: predictive-cache-report
+  language: python
+  stages: [pre-push, post-commit]
+  always_run: true
+  pass_filenames: false

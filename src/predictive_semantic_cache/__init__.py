@@ -26,6 +26,13 @@ from .integrations.llama_index import (
     build_predictive_ingestion_pipeline,
 )
 from .ci.reporter import SemanticCacheReporter
+from .connectors import (
+    BaseVectorConnector,
+    SyncResult,
+    InMemoryVectorConnector,
+    ChromaConnector,
+    QdrantConnector,
+)
 
 __all__ = [
     "__version__",
@@ -47,4 +54,9 @@ __all__ = [
     "PredictiveCacheFilter",
     "build_predictive_ingestion_pipeline",
     "SemanticCacheReporter",
+    "BaseVectorConnector",
+    "SyncResult",
+    "InMemoryVectorConnector",
+    "ChromaConnector",
+    "QdrantConnector",
 ]
