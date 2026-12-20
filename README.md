@@ -37,7 +37,9 @@ The framework operates across three key phases:
 
 ## Key Features
 
-- **Tree-Sitter AST & Call-Graph Parser**: Multi-language parsing of classes, methods, functions, and call relationships without requiring full compiler environments.
+- **Tree-Sitter AST & Call-Graph Parser**: Multi-language parsing of classes, methods, functions, and call relationships across **Python**, **TypeScript**, **JavaScript**, **Go**, and **Java** without requiring full compiler environments.
+- **Automatic Language Detection & Registry**: Pluggable `LanguageRegistry` architecture with per-file adapter routing and unified cross-language dependency graphs.
+- **CI/CD Cost-Guard Reporting**: Dedicated `predictive-cache-report` CLI to measure cache retention rates, token savings, and generate formatted Markdown PR summaries.
 - **Graph & Evolution Feature Extraction**: Computes structural metrics (centrality, degree, depth), evolutionary stats (churn, diff size, modification frequency), and Graph Transition Descriptors (GTD).
 - **ML Drift Prediction**: Supports LightGBM, Random Forest, HistGradientBoosting, and ExtraTrees with recall-calibrated decision thresholds to ensure stale entities are never missed.
 - **Drop-in LlamaIndex Integration**: Custom `CodeGraphNodeParser` and `PredictiveCacheFilter` transformation components that fit directly into standard LlamaIndex ingestion pipelines.
@@ -78,7 +80,7 @@ The easiest way to use the library. Automatically loads the bundled 50 KB pre-tr
 ```python
 from predictive_semantic_cache import PredictiveCache
 
-# Point to your repository
+# Point to your repository (auto-detects Python, TypeScript, Go, Java, etc.)
 cache = PredictiveCache(repo_path=".")
 
 # Detect functions and classes requiring re-embedding between Git commits
@@ -91,7 +93,28 @@ for ent in stale_entities:
 
 ---
 
-### 2. Custom Model Training & Inference
+### 2. Polyglot & Multi-Language Support
+
+`PredictiveCache` supports multi-language codebases out of the box:
+* **Python** (`.py`)
+* **TypeScript** (`.ts`, `.tsx`)
+* **JavaScript** (`.js`, `.jsx`, `.mjs`, `.cjs`)
+* **Go** (`.go`)
+* **Java** (`.java`)
+
+```python
+from predictive_semantic_cache import PredictiveCache
+
+# Auto-detect all languages present in the repository:
+cache = PredictiveCache(repo_path="./my-monorepo")
+
+# Or explicitly restrict to specific languages:
+cache = PredictiveCache(repo_path="./my-repo", languages=["typescript", "python"])
+```
+
+---
+
+### 3. Custom Model Training & Inference
 
 You can also train a custom `DriftPredictor` model tailored specifically to your codebase's architecture and Git history:
 
@@ -106,11 +129,11 @@ cache = PredictiveCache(
 )
 stale_entities = cache.get_stale_entities("HEAD~1", "HEAD")
 ```
-*For complete instructions on extracting features and training your own model, see [examples/05_train_custom_model.py](examples/05_train_custom_model.py).*
+*For complete instructions on extracting features and training your own model, see [examples/05_train_custom_model.py](examples/05_train_custom_model.py) or [scripts/train_polyglot_model.py](scripts/train_polyglot_model.py).*
 
 ---
 
-### 3. LlamaIndex Ingestion Pipeline
+### 4. LlamaIndex Ingestion Pipeline
 
 Integrate predictive cache invalidation directly into your LlamaIndex RAG pipeline:
 
@@ -119,7 +142,7 @@ from predictive_semantic_cache.integrations.llama_index import (
     build_predictive_ingestion_pipeline,
 )
 
-# Build pipeline (predictor_or_path=None auto-loads the default model!)
+# Build pipeline (auto-detects languages and loads default model)
 pipeline = build_predictive_ingestion_pipeline(
     repo_path="./my-repo",
     predictor_or_path=None,  # Or pass your custom model path
@@ -130,6 +153,67 @@ stale_nodes = pipeline["cache_filter"](nodes)
 
 # Only stale nodes proceed to embedding and vector store upsert!
 print(f"Total nodes: {len(nodes)} -> Re-embedding only: {len(stale_nodes)}")
+```
+
+---
+
+## CI/CD Cost-Guard & PR Reporting CLI
+
+Generate instant semantic cache invalidation and token cost-savings reports on pull requests or git diffs:
+
+```bash
+predictive-cache-report --from main --to HEAD --format markdown --output pr_report.md
+```
+
+Or write directly to GitHub Actions Step Summary (`$GITHUB_STEP_SUMMARY`):
+```bash
+predictive-cache-report --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }} --format github_step_summary
+```
+
+A complete, ready-to-use GitHub Actions workflow is provided at [`.github/workflows/predictive_cache_pr.yml`](.github/workflows/predictive_cache_pr.yml).
+
+---
+
+## Direct Vector Database Synchronization
+
+Instead of writing manual glue code to embed drifted entities, purge deleted functions, and update your vector database, synchronize your vector store in a single call:
+
+```python
+from predictive_semantic_cache import PredictiveCache
+from predictive_semantic_cache.connectors import ChromaConnector, QdrantConnector, InMemoryVectorConnector
+
+cache = PredictiveCache(repo_path=".")
+
+# 1. Connect to ChromaDB (or QdrantClient / InMemoryVectorConnector)
+connector = ChromaConnector(collection=my_chroma_collection)
+
+# 2. Sync from last known commit to HEAD (or specify from_commit / to_commit)
+result = cache.sync_vector_store(
+    connector=connector,
+    from_commit="HEAD~1",
+    to_commit="HEAD",
+    # embedder=my_embed_fn  # Optional: custom embedding function or model
+)
+
+print(f"Upserted drifted entities: {result.stale_upserted_count}")
+print(f"Purged deleted entities: {result.deleted_count}")
+print(f"Estimated token savings: {result.estimated_tokens_saved} tokens")
+```
+
+---
+
+## Pre-commit Hook Integration
+
+Keep developer vector stores fresh automatically on local commits or pushes with pre-commit:
+
+```yaml
+# .pre-commit-config.yaml
+repos:
+  - repo: https://github.com/KMohnishM/predictive-semantic-cache-invalidation
+    rev: v0.2.1
+    hooks:
+      - id: predictive-cache-report
+        stages: [pre-push, post-commit]
 ```
 
 ---
@@ -146,43 +230,23 @@ Check out the [`examples/`](examples/) directory for complete, copy-pasteable wo
 
 ---
 
-### 2. Standalone Code Graph & AST Parsing
+### Standalone Code Graph & AST Parsing
 
 ```python
 from predictive_semantic_cache import TreeSitterRepoParser
 
-# Initialize parser on a target repository
+# Initialize parser on a target repository (supports Python, TypeScript, Go, Java)
 parser = TreeSitterRepoParser(repo_path="./my-repo")
 parser.parse_directory("./my-repo")
 
-# Access extracted entities (classes, functions, methods)
+# Access extracted entities (classes, functions, methods, structs)
 for entity_id, entity in parser.entities.items():
     print(f"Entity: {entity_id} ({entity.entity_type}) at {entity.file_path}:{entity.lineno}")
 
 # Query caller/callee relationships
 graph = parser.get_graph()
-callers = list(graph.predecessors("my_module::func_a"))
-callees = list(graph.successors("my_module::func_a"))
-```
-
----
-
-### 3. Extract Features and Predict Drift
-
-```python
-from predictive_semantic_cache import FeatureExtractor, DriftPredictor
-
-# Extract structural and evolutionary features
-extractor = FeatureExtractor(repo_parser=parser, parser_a=previous_parser)
-features = extractor.extract_features(
-    entity_id="my_module::func_a",
-    modified_entities={"my_module::func_b"}
-)
-
-# Load predictor and evaluate drift
-predictor = DriftPredictor.load_artifact("drift_predictor.pkl")
-is_stale = predictor.predict([list(features.values())])[0]
-print(f"Should invalidate cache: {bool(is_stale)}")
+callers = list(graph.predecessors("service.ts::runPipeline"))
+callees = list(graph.successors("service.ts::runPipeline"))
 ```
 
 ---
@@ -193,6 +257,11 @@ The package bundles a reproducible retrieval benchmark CLI to measure staleness 
 
 ```bash
 predictive-cache-benchmark --repo-path ./my-repo --num-commits 10 --strategies predictive_ml,changed_only,full_reindex
+```
+
+To restrict to specific languages during benchmarking:
+```bash
+predictive-cache-benchmark --repo-path ./my-repo --languages typescript python
 ```
 
 ---

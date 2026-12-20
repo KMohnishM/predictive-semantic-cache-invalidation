@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "predictive-semantic-cache-invalidation"
-version = "0.1.0"
+version = "0.2.1"
 description = "Predictive semantic cache invalidation for RAG and code search across Git revisions"
 readme = "README.md"
 requires-python = ">=3.9"
@@ -70,6 +70,19 @@ docs = [
     "mkdocs-material>=9.5.0",
     "mkdocstrings[python]>=0.24.0",
 ]
+connectors = [
+    "chromadb>=0.4.0",
+    "qdrant-client>=1.7.0",
+    "pinecone>=5.0.0",
+    "weaviate-client>=4.0.0",
+    "faiss-cpu>=1.7.4",
+    "psycopg[binary]>=3.1.0",
+    "pgvector>=0.2.0",
+]
+embeddings = [
+    "openai>=1.0.0",
+    "sentence-transformers>=2.2.0",
+]
 all = [
     "lightgbm>=4.0.0",
     "llama-index-core>=0.10.0",
@@ -80,6 +93,14 @@ all = [
     "cpgqls-client>=0.0.9",
     "mkdocs-material>=9.5.0",
     "mkdocstrings[python]>=0.24.0",
+    "chromadb>=0.4.0",
+    "qdrant-client>=1.7.0",
+    "pinecone>=5.0.0",
+    "weaviate-client>=4.0.0",
+    "faiss-cpu>=1.7.4",
+    "psycopg[binary]>=3.1.0",
+    "pgvector>=0.2.0",
+    "openai>=1.0.0",
 ]
 dev = [
     "pytest>=7.0.0",
@@ -97,6 +118,7 @@ Issues = "https://github.com/KMohnishM/predictive-semantic-cache-invalidation/is
 
 [project.scripts]
 predictive-cache-benchmark = "predictive_semantic_cache.benchmarking.cli:main"
+predictive-cache-report = "predictive_semantic_cache.ci.reporter:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

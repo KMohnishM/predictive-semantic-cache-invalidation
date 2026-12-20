@@ -1,10 +1,14 @@
-"""Tree-sitter based Python repository parser and dependency graph builder."""
+"""Tree-sitter based multi-language repository parser and dependency graph builder."""
 
+from __future__ import annotations
 import os
 from pathlib import Path
-from typing import Dict, List, Set, Tuple, Optional
+from typing import Dict, List, Set, Tuple, Optional, Union, Any
 import networkx as nx
 import logging
+
+from .languages import LanguageRegistry, LanguageAdapter
+
 try:
     import tree_sitter_language_pack
 except ImportError:
@@ -20,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 
 class Entity:
-    """Represents a code entity (function, method, or class)."""
+    """Represents a code entity (function, method, class, struct, interface)."""
 
     def __init__(self, entity_id: str, entity_type: str, file_path: str,
                  lineno: int, end_lineno: int, source_code: str,
@@ -34,7 +38,7 @@ class Entity:
 
         Args:
             entity_id: Unique identifier (e.g., "path::class::method")
-            entity_type: Type of entity ("function", "method", "class")
+            entity_type: Type of entity ("function", "method", "class", "interface", "struct")
             file_path: Path to the file containing this entity
             lineno: Starting line number
             end_lineno: Ending line number
@@ -63,19 +67,40 @@ class Entity:
 
 
 class TreeSitterRepoParser:
-    """Parses source files using Tree-sitter and builds dependency graph."""
+    """Parses source files across multiple programming languages and builds dependency graphs."""
 
-    def __init__(self, repo_path: str, language: str = 'python'):
+    def __init__(
+        self,
+        repo_path: Union[str, Path],
+        language: Optional[Union[str, List[str]]] = None
+    ):
         """
         Initialize repository parser.
 
         Args:
             repo_path: Path to the repository root
-            language: Programming language to parse ('python')
+            language: Programming language(s) to parse (e.g. 'python', ['python', 'typescript']).
+                      If None, automatically detected from the repository.
         """
         self.repo_path = Path(repo_path).resolve()
-        self.language_name = language.lower()
-        self.parser = self._create_ts_parser(self.language_name)
+
+        if language is None:
+            detected = LanguageRegistry.detect_languages_in_directory(self.repo_path)
+            self.languages: Set[str] = set(detected)
+            self.language_name: str = detected[0] if detected else "python"
+        elif isinstance(language, str):
+            self.languages = {language.lower()}
+            self.language_name = language.lower()
+        else:
+            self.languages = {l.lower() for l in language}
+            self.language_name = list(self.languages)[0] if self.languages else "python"
+
+        self._parser_cache: Dict[str, Any] = {}
+        # Backwards compatibility: self.parser provides a default parser instance
+        default_adapter = LanguageRegistry.get_adapter(self.language_name)
+        grammar_name = default_adapter.get_parser_language_name() if default_adapter else "python"
+        self.parser = self._get_ts_parser(grammar_name)
+
         self.graph = nx.DiGraph()
         self.entities: Dict[str, Entity] = {}
         self.symbol_table: Dict[str, Dict[str, str]] = {}  # RelPath -> {ImportName: Target}
@@ -86,29 +111,29 @@ class TreeSitterRepoParser:
         self._nearest_modified_cache: Optional[Dict[str, int]] = None
         self._nearest_modified_seed: Optional[frozenset] = None
 
+    def _get_ts_parser(self, grammar_name: str) -> Any:
+        """Get or create cached tree-sitter Parser for grammar."""
+        if grammar_name not in self._parser_cache:
+            self._parser_cache[grammar_name] = LanguageRegistry.get_parser(grammar_name)
+        return self._parser_cache[grammar_name]
+
     @staticmethod
     def _create_ts_parser(language_name: str):
-        """Return a tree-sitter Parser for ``language_name``."""
-        try:
-            if tree_sitter_language_pack is not None:
-                return tree_sitter_language_pack.get_parser(language_name)
-            raise ImportError("tree_sitter_language_pack not available")
-        except Exception as exc:
-            if tree_sitter_python is not None and language_name == "python":
-                logger.info("Using local tree_sitter_python parser fallback")
-                return Parser(Language(tree_sitter_python.language()))
-            raise RuntimeError(f"Could not load tree-sitter parser for {language_name}: {exc}")
+        """Return a tree-sitter Parser for ``language_name`` (legacy helper)."""
+        return LanguageRegistry.get_parser(language_name)
 
     def __getstate__(self):
-        # tree_sitter.Parser cannot be pickled; it holds no parse state, so it is
-        # recreated on load (lets a parsed snapshot be cached to disk).
         state = self.__dict__.copy()
         state["parser"] = None
+        state["_parser_cache"] = {}
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self.parser = self._create_ts_parser(self.language_name)
+        self._parser_cache = {}
+        default_adapter = LanguageRegistry.get_adapter(self.language_name)
+        grammar_name = default_adapter.get_parser_language_name() if default_adapter else "python"
+        self.parser = self._get_ts_parser(grammar_name)
 
     def _invalidate_graph_caches(self) -> None:
         """Clear cached derived graphs/distances after the graph is mutated."""
@@ -120,117 +145,42 @@ class TreeSitterRepoParser:
     def _get_entity_id(self, file_path: str, class_name: Optional[str],
                        func_name: str) -> str:
         """Generate unique entity ID."""
+        clean_path = file_path.replace("\\", "/")
         if class_name:
-            return f"{file_path}::{class_name}::{func_name}"
-        else:
-            return f"{file_path}::{func_name}"
+            return f"{clean_path}::{class_name}::{func_name}"
+        return f"{clean_path}::{func_name}"
 
     def _get_relative_path(self, absolute_path: str) -> str:
         """Convert absolute path to relative path from repo root."""
         return str(Path(absolute_path).relative_to(self.repo_path)).replace("\\", "/")
 
     def _analyze_tree_sitter_metrics(self, node) -> Dict[str, float]:
-        """Extract Python code complexity metrics directly from Tree-sitter node."""
-        decision_types = {
-            'if_statement', 'for_statement', 'while_statement',
-            'except_clause', 'boolean_operator', 'conditional_expression',
-            'case_clause'
-        }
-        nesting_types = {
-            'if_statement', 'for_statement', 'while_statement',
-            'try_statement', 'with_statement'
-        }
-
-        branch_count = 0
-        node_count = 0
-        max_depth = 0
-        return_count = 0
-
-        def walk(n, current_depth):
-            """Walk AST node tree recursively to compute node metrics and nesting depth."""
-            nonlocal branch_count, node_count, max_depth, return_count
-            node_count += 1
-
-            if n.type in decision_types:
-                branch_count += 1
-                if n.type == 'if_statement':
-                    for c in n.children:
-                        if c.type == 'elif_clause':
-                            branch_count += 1
-
-            if n.type == 'return_statement':
-                return_count += 1
-
-            next_depth = current_depth + 1 if n.type in nesting_types else current_depth
-            max_depth = max(max_depth, current_depth)
-
-            for c in n.children:
-                walk(c, next_depth)
-
-        walk(node, 0)
-
-        # Count declared parameters only (named children), not the parentheses /
-        # commas, and not a leading self/cls receiver.
-        param_count = 0
-        params_node = node.child_by_field_name('parameters')
-        if params_node:
-            params = [c for c in params_node.named_children if c.type != 'comment']
-            if params and params[0].type == 'identifier' and params[0].text in (b'self', b'cls'):
-                params = params[1:]
-            param_count = len(params)
-
+        """Legacy helper: analyze metrics using PythonAdapter."""
+        py_adapter = LanguageRegistry.get_adapter("python")
+        if py_adapter:
+            return py_adapter.analyze_metrics(node)
         return {
-            'cyclomatic_complexity': float(1 + branch_count),
-            'ast_node_count': float(node_count),
-            'max_nesting_depth': float(max_depth),
-            'param_count': float(param_count),
-            'return_count': float(return_count)
+            'cyclomatic_complexity': 1.0,
+            'ast_node_count': 0.0,
+            'max_nesting_depth': 0.0,
+            'param_count': 0.0,
+            'return_count': 0.0
         }
 
     def _build_symbol_table(self, root_node, file_path: str,
                              source_bytes: bytes) -> Dict[str, str]:
-        """Build symbol table for imports in a file using Tree-sitter."""
-        symbol_table = {}
-
-        def _traverse_imports(node):
-            """Traverse AST nodes recursively to collect import statements into symbol table."""
-            if node.type in ('import_statement', 'import_from_statement'):
-                if node.type == 'import_statement':
-                    for child in node.children:
-                        if child.type in ('dotted_name', 'aliased_import'):
-                            text = child.text.decode('utf-8', errors='ignore')
-                            if ' as ' in text:
-                                orig, alias = text.split(' as ')
-                                symbol_table[alias.strip()] = f"import:{orig.strip()}"
-                            else:
-                                symbol_table[text.strip()] = f"import:{text.strip()}"
-
-                elif node.type == 'import_from_statement':
-                    module_name = ""
-                    module_node = node.child_by_field_name('module_name')
-                    if module_node:
-                        module_name = module_node.text.decode('utf-8', errors='ignore')
-
-                    for child in node.children:
-                        if child.type == 'dotted_name' and child != module_node:
-                            alias = child.text.decode('utf-8', errors='ignore')
-                            full = f"{module_name}.{alias}" if module_name else alias
-                            symbol_table[alias] = f"import:{full}"
-                        elif child.type == 'aliased_import':
-                            text = child.text.decode('utf-8', errors='ignore')
-                            if ' as ' in text:
-                                orig, alias = text.split(' as ')
-                                full = f"{module_name}.{orig.strip()}" if module_name else orig.strip()
-                                symbol_table[alias.strip()] = f"import:{full}"
-
-            for child in node.children:
-                _traverse_imports(child)
-
-        _traverse_imports(root_node)
-        return symbol_table
+        """Legacy helper: build symbol table."""
+        adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+        if adapter and hasattr(adapter, "_build_symbol_table"):
+            return adapter._build_symbol_table(root_node, file_path, source_bytes)
+        return {}
 
     def _parse_file(self, file_path: str) -> Tuple[List[Entity], Dict[str, str]]:
-        """Parse a Python source file using Tree-sitter and extract entities."""
+        """Parse source file using its corresponding language adapter."""
+        adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+        if not adapter:
+            return [], {}
+
         try:
             with open(file_path, 'rb') as f:
                 source_bytes = f.read()
@@ -238,235 +188,63 @@ class TreeSitterRepoParser:
             logger.error(f"Failed to read file {file_path}: {e}")
             return [], {}
 
+        grammar_name = adapter.get_parser_language_name(file_path)
+        parser = self._get_ts_parser(grammar_name)
         try:
-            tree = self.parser.parse(source_bytes)
+            tree = parser.parse(source_bytes)
         except Exception as e:
             logger.error(f"Tree-sitter parse error in {file_path}: {e}")
             return [], {}
 
         rel_path = self._get_relative_path(file_path)
-        entities = []
-        symbol_table = self._build_symbol_table(tree.root_node, rel_path, source_bytes)
-
-        def _traverse_nodes(node, current_class: Optional[str] = None):
-            """Traverse AST nodes recursively to extract function and class entities."""
-            if node.type == 'class_definition':
-                name_node = node.child_by_field_name('name')
-                class_name = name_node.text.decode('utf-8', errors='ignore') if name_node else "UnknownClass"
-                class_id = self._get_entity_id(rel_path, None, class_name)
-
-                start_line = node.start_point[0] + 1
-                end_line = node.end_point[0] + 1
-                code_snippet = source_bytes[node.start_byte:node.end_byte].decode('utf-8', errors='ignore')
-                ts_metrics = self._analyze_tree_sitter_metrics(node)
-
-                class_entity = Entity(
-                    entity_id=class_id,
-                    entity_type="class",
-                    file_path=rel_path,
-                    lineno=start_line,
-                    end_lineno=end_line,
-                    source_code=code_snippet,
-                    cyclomatic_complexity=ts_metrics['cyclomatic_complexity'],
-                    ast_node_count=ts_metrics['ast_node_count'],
-                    max_nesting_depth=ts_metrics['max_nesting_depth'],
-                    param_count=ts_metrics['param_count'],
-                    return_count=ts_metrics['return_count']
-                )
-                entities.append(class_entity)
-
-                body_node = node.child_by_field_name('body')
-                if body_node:
-                    for child in body_node.children:
-                        _traverse_nodes(child, current_class=class_name)
-
-            elif node.type == 'function_definition':
-                name_node = node.child_by_field_name('name')
-                func_name = name_node.text.decode('utf-8', errors='ignore') if name_node else "unknown_func"
-
-                entity_type = "method" if current_class else "function"
-                entity_id = self._get_entity_id(rel_path, current_class, func_name)
-
-                start_line = node.start_point[0] + 1
-                end_line = node.end_point[0] + 1
-                code_snippet = source_bytes[node.start_byte:node.end_byte].decode('utf-8', errors='ignore')
-                ts_metrics = self._analyze_tree_sitter_metrics(node)
-
-                func_entity = Entity(
-                    entity_id=entity_id,
-                    entity_type=entity_type,
-                    file_path=rel_path,
-                    lineno=start_line,
-                    end_lineno=end_line,
-                    source_code=code_snippet,
-                    cyclomatic_complexity=ts_metrics['cyclomatic_complexity'],
-                    ast_node_count=ts_metrics['ast_node_count'],
-                    max_nesting_depth=ts_metrics['max_nesting_depth'],
-                    param_count=ts_metrics['param_count'],
-                    return_count=ts_metrics['return_count']
-                )
-                entities.append(func_entity)
-
-            else:
-                for child in node.children:
-                    _traverse_nodes(child, current_class=current_class)
-
-        _traverse_nodes(tree.root_node, current_class=None)
-        return entities, symbol_table
+        return adapter.extract_entities(tree.root_node, rel_path, source_bytes)
 
     def _resolve_external_import(self, import_str: str, local_entities: Dict[str, Entity]) -> Optional[str]:
-        """Resolve import string to local entity ID if it exists."""
-        if not import_str.startswith("import:"):
-            return None
-
-        parts = import_str[len("import:"):].split(".")
-        if not parts:
-            return None
-
-        for i in range(len(parts), 0, -1):
-            module_parts = parts[:i]
-            entity_parts = parts[i:]
-
-            possible_paths = [
-                "/".join(module_parts) + ".py",
-                "src/" + "/".join(module_parts) + ".py"
-            ]
-
-            for rel_path in possible_paths:
-                rel_path = rel_path.replace("\\", "/")
-
-                file_entities = [
-                    ent for ent in local_entities.values()
-                    if ent.file_path == rel_path
-                ]
-
-                if file_entities:
-                    if not entity_parts:
-                        return None
-
-                    if len(entity_parts) == 1:
-                        ent_id = f"{rel_path}::{entity_parts[0]}"
-                        if ent_id in local_entities:
-                            return ent_id
-                    elif len(entity_parts) == 2:
-                        ent_id = f"{rel_path}::{entity_parts[0]}::{entity_parts[1]}"
-                        if ent_id in local_entities:
-                            return ent_id
-
+        """Legacy helper: resolve external import."""
+        py_adapter = LanguageRegistry.get_adapter("python")
+        if py_adapter:
+            return py_adapter.resolve_import_target(import_str, local_entities)
         return None
 
     def _resolve_call_target(self, call_name: str, local_entities: Dict[str, Entity],
                              symbol_table: Dict[str, str], file_path: str,
                              current_class: Optional[str] = None) -> Optional[str]:
-        """Resolve function/method call target name to entity ID with high precision."""
-        if not call_name:
-            return None
-
-        # 1. Resolve local method calls (if current_class is present)
-        if current_class:
-            local_method_id = f"{file_path}::{current_class}::{call_name}"
-            if local_method_id in local_entities:
-                return local_method_id
-
-        # 2. Resolve local module-level function calls
-        local_func_id = f"{file_path}::{call_name}"
-        if local_func_id in local_entities:
-            return local_func_id
-
-        # 3. Resolve imports from symbol table
-        if call_name in symbol_table:
-            resolved = self._resolve_external_import(symbol_table[call_name], local_entities)
-            if resolved:
-                return resolved
-
-        # 4. Suffix matching (fallback) - only resolve if unique or highly likely
-        matches = []
-        for entity_id, entity in local_entities.items():
-            if entity.entity_type in ["method", "function"]:
-                if entity_id.endswith(f"::{call_name}"):
-                    matches.append(entity_id)
-
-        if len(matches) == 1:
-            return matches[0]
-        elif len(matches) > 1:
-            # If multiple matches, prioritize matches in the same module / directory
-            file_dir = os.path.dirname(file_path)
-            close_matches = [m for m in matches if os.path.dirname(local_entities[m].file_path) == file_dir]
-            if len(close_matches) == 1:
-                return close_matches[0]
-
+        """Legacy helper: resolve call target."""
+        adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+        if adapter:
+            return adapter.resolve_call_target(
+                call_name, local_entities, symbol_table, file_path, current_class
+            )
         return None
 
     def _extract_edges(self, root_node, file_path: str,
                        local_entities: Dict[str, Entity],
                        symbol_table: Dict[str, str],
                        source_bytes: bytes) -> List[Tuple[str, str]]:
-        """Extract caller -> callee dependency edges using Tree-sitter AST nodes."""
-        edges = []
+        """Legacy helper: extract edges."""
+        adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+        if adapter:
+            return adapter.extract_edges(root_node, file_path, local_entities, symbol_table, source_bytes)
+        return []
 
-        def _scan_calls_and_definitions(node, current_entity_id: Optional[str] = None,
-                                        current_class: Optional[str] = None,
-                                        in_function: bool = False):
-            """Scan AST nodes recursively to record call graph edges between entities.
-
-            Mirrors the entity extraction in _parse_file: classes and functions are
-            entities only outside function bodies, and methods are keyed by their
-            enclosing class, so calls are credited to the right entity even when
-            several classes in a file define a method with the same name.
-            Calls inside nested functions are credited to the enclosing entity.
-            """
-            active_id = current_entity_id
-            child_class = current_class
-            child_in_function = in_function
-
-            if not in_function and node.type in ('function_definition', 'class_definition'):
-                name_node = node.child_by_field_name('name')
-                name = name_node.text.decode('utf-8', errors='ignore') if name_node else ""
-
-                if node.type == 'class_definition':
-                    class_id = self._get_entity_id(file_path, None, name)
-                    if class_id in local_entities:
-                        active_id = class_id
-                    child_class = name
-                else:
-                    func_id = self._get_entity_id(file_path, current_class, name)
-                    if func_id in local_entities:
-                        active_id = func_id
-                    child_in_function = True
-
-            elif node.type == 'call' and active_id:
-                func_node = node.child_by_field_name('function')
-                if func_node:
-                    call_text = func_node.text.decode('utf-8', errors='ignore')
-                    call_name = call_text.split('.')[-1]
-
-                    # Parse current_class from active_id
-                    caller_class = None
-                    parts = active_id.split("::")
-                    if len(parts) == 3:
-                        caller_class = parts[1]
-
-                    callee_id = self._resolve_call_target(
-                        call_name, local_entities, symbol_table,
-                        file_path=file_path, current_class=caller_class
-                    )
-                    if callee_id and callee_id in local_entities and callee_id != active_id:
-                        edges.append((active_id, callee_id))
-
-            for child in node.children:
-                _scan_calls_and_definitions(child, current_entity_id=active_id,
-                                            current_class=child_class,
-                                            in_function=child_in_function)
-
-        _scan_calls_and_definitions(root_node, current_entity_id=None)
-        return edges
-
-    def parse_file(self, file_path: str) -> None:
-        """Parse a single file and add entities/edges to graph."""
-        if not file_path.endswith('.py'):
+    def parse_file_content(self, file_path: str, content: Union[str, bytes]) -> None:
+        """Parse file content in-memory (e.g. from a git commit) and add entities/symbol table."""
+        adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+        if not adapter:
             return
 
-        entities, symbol_table = self._parse_file(file_path)
+        source_bytes = content.encode("utf-8") if isinstance(content, str) else content
+        grammar_name = adapter.get_parser_language_name(file_path)
+        parser = self._get_ts_parser(grammar_name)
+
+        try:
+            tree = parser.parse(source_bytes)
+        except Exception as e:
+            logger.error(f"Tree-sitter parse error for in-memory file {file_path}: {e}")
+            return
+
+        rel_path = file_path.replace("\\", "/")
+        entities, symbol_table = adapter.extract_entities(tree.root_node, rel_path, source_bytes)
 
         for entity in entities:
             self.entities[entity.entity_id] = entity
@@ -478,80 +256,127 @@ class TreeSitterRepoParser:
                 'source_code': entity.source_code
             })
 
-        rel_path = self._get_relative_path(file_path)
         self.symbol_table[rel_path] = symbol_table
+        self._invalidate_graph_caches()
+
+    def parse_file(self, file_path: str) -> None:
+        """Parse a single file and add entities/edges to graph."""
+        adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+        if not adapter:
+            return
 
         try:
             with open(file_path, 'rb') as f:
                 source_bytes = f.read()
-            tree = self.parser.parse(source_bytes)
-            edges = self._extract_edges(tree.root_node, rel_path, self.entities, symbol_table, source_bytes)
+        except Exception as e:
+            logger.error(f"Failed to read file {file_path}: {e}")
+            return
 
+        grammar_name = adapter.get_parser_language_name(file_path)
+        parser = self._get_ts_parser(grammar_name)
+
+        try:
+            tree = parser.parse(source_bytes)
+        except Exception as e:
+            logger.error(f"Tree-sitter parse error in {file_path}: {e}")
+            return
+
+        rel_path = self._get_relative_path(file_path)
+        entities, symbol_table = adapter.extract_entities(tree.root_node, rel_path, source_bytes)
+
+        for entity in entities:
+            self.entities[entity.entity_id] = entity
+            self.graph.add_node(entity.entity_id, **{
+                'type': entity.entity_type,
+                'file_path': entity.file_path,
+                'lineno': entity.lineno,
+                'end_lineno': entity.end_lineno,
+                'source_code': entity.source_code
+            })
+
+        self.symbol_table[rel_path] = symbol_table
+
+        try:
+            edges = adapter.extract_edges(tree.root_node, rel_path, self.entities, symbol_table, source_bytes)
             for caller_id, callee_id in edges:
                 self.graph.add_edge(caller_id, callee_id, type='calls')
-
         except Exception as e:
             logger.error(f"Failed to extract edges from {file_path}: {e}")
 
         self._invalidate_graph_caches()
 
     def parse_directory(self, directory: str) -> None:
-        """Parse all Python files in a directory using two-pass resolution."""
+        """Parse all supported source files in a directory using two-pass resolution."""
         dir_path = Path(directory).resolve()
-        py_files = []
+        source_files = []
         ignored_parts = {
             "venv", ".venv", "env", ".env", "__pycache__", ".git", "build", "dist",
-            ".pytest_cache", ".eggs", "site-packages", ".tox", ".nox"
+            ".pytest_cache", ".eggs", "site-packages", ".tox", ".nox",
+            "node_modules", ".next", ".nuxt", "target", "vendor"
         }
-        for py_file in dir_path.rglob("*.py"):
-            parts = set(py_file.parts)
+        supported_exts = LanguageRegistry.get_all_supported_extensions(self.languages)
+
+        for f in dir_path.rglob("*"):
+            if not f.is_file():
+                continue
+            if f.suffix.lower() not in supported_exts:
+                continue
+            parts = set(f.parts)
             if parts & ignored_parts:
                 continue
-            rel_p = str(py_file.relative_to(dir_path)).replace("\\", "/")
-            if rel_p.startswith("tests/") or "/tests/" in rel_p or py_file.name.startswith("test_"):
+            rel_p = str(f.relative_to(dir_path)).replace("\\", "/")
+            if rel_p.startswith("tests/") or "/tests/" in rel_p or f.name.startswith("test_"):
                 continue
-            py_files.append(str(py_file.resolve()))
+            source_files.append(str(f.resolve()))
 
         # Pass 1: Parse entities and symbol tables
-        for py_file in py_files:
-            entities, symbol_table = self._parse_file(py_file)
+        file_ast_cache: Dict[str, Tuple[LanguageAdapter, Any, str, bytes]] = {}
+        for file_path in source_files:
+            adapter = LanguageRegistry.get_adapter_for_file(file_path, self.languages)
+            if not adapter:
+                continue
+            try:
+                with open(file_path, 'rb') as f:
+                    source_bytes = f.read()
+                grammar_name = adapter.get_parser_language_name(file_path)
+                parser = self._get_ts_parser(grammar_name)
+                tree = parser.parse(source_bytes)
+                rel_path = self._get_relative_path(file_path)
 
-            for entity in entities:
-                self.entities[entity.entity_id] = entity
-                self.graph.add_node(entity.entity_id, **{
-                    'type': entity.entity_type,
-                    'file_path': entity.file_path,
-                    'lineno': entity.lineno,
-                    'end_lineno': entity.end_lineno,
-                    'source_code': entity.source_code
-                })
+                entities, symbol_table = adapter.extract_entities(tree.root_node, rel_path, source_bytes)
+                for entity in entities:
+                    self.entities[entity.entity_id] = entity
+                    self.graph.add_node(entity.entity_id, **{
+                        'type': entity.entity_type,
+                        'file_path': entity.file_path,
+                        'lineno': entity.lineno,
+                        'end_lineno': entity.end_lineno,
+                        'source_code': entity.source_code
+                    })
 
-            rel_path = self._get_relative_path(py_file)
-            self.symbol_table[rel_path] = symbol_table
+                self.symbol_table[rel_path] = symbol_table
+                file_ast_cache[file_path] = (adapter, tree, rel_path, source_bytes)
+            except Exception as e:
+                logger.error(f"Failed to parse entities in {file_path}: {e}")
 
         # Pass 2: Extract dependency edges
-        for py_file in py_files:
-            rel_path = self._get_relative_path(py_file)
+        for file_path, (adapter, tree, rel_path, source_bytes) in file_ast_cache.items():
             symbol_table = self.symbol_table.get(rel_path, {})
             try:
-                with open(py_file, 'rb') as f:
-                    source_bytes = f.read()
-                tree = self.parser.parse(source_bytes)
-                edges = self._extract_edges(tree.root_node, rel_path, self.entities, symbol_table, source_bytes)
-
+                edges = adapter.extract_edges(tree.root_node, rel_path, self.entities, symbol_table, source_bytes)
                 for caller_id, callee_id in edges:
                     self.graph.add_edge(caller_id, callee_id, type='calls')
-
             except Exception as e:
-                logger.error(f"Failed to extract edges from {py_file}: {e}")
+                logger.error(f"Failed to extract edges from {file_path}: {e}")
 
         self._invalidate_graph_caches()
 
     def remove_file(self, file_path: str) -> None:
         """Remove entities and edges for a deleted file."""
+        clean_path = file_path.replace("\\", "/")
         entities_to_remove = [
             entity_id for entity_id, entity in self.entities.items()
-            if entity.file_path == file_path
+            if entity.file_path == clean_path
         ]
 
         for entity_id in entities_to_remove:
@@ -560,8 +385,8 @@ class TreeSitterRepoParser:
             if entity_id in self.entities:
                 del self.entities[entity_id]
 
-        if file_path in self.symbol_table:
-            del self.symbol_table[file_path]
+        if clean_path in self.symbol_table:
+            del self.symbol_table[clean_path]
 
         self._invalidate_graph_caches()
 
@@ -581,7 +406,7 @@ class TreeSitterRepoParser:
         return list(self.entities.values())
 
     def get_code_metrics(self, entity_id: str) -> Dict[str, float]:
-        """Get Tree-sitter extracted Python code complexity metrics for an entity."""
+        """Get Tree-sitter extracted code complexity metrics for an entity."""
         entity = self.get_entity(entity_id)
         if not entity:
             return {
@@ -619,8 +444,6 @@ class TreeSitterRepoParser:
         reverse_graph = self._reverse_graph_cache
         if max_hops is None:
             return nx.descendants(reverse_graph, entity_id)
-        # Breadth-first with a distance cutoff: every node within max_hops is
-        # found (depth-limited DFS can miss nodes first reached via a longer path).
         return set(nx.single_source_shortest_path_length(reverse_graph, entity_id, cutoff=max_hops))
 
     def get_dependencies(self, entity_id: str, max_hops: Optional[int] = None) -> Set[str]:
@@ -641,14 +464,7 @@ class TreeSitterRepoParser:
 
     def get_nearest_modified_distance(self, entity_id: str,
                                        modified_entities: Set[str]) -> Optional[int]:
-        """
-        Get shortest (undirected) distance to the nearest modified entity.
-
-        Computed once per distinct modified_entities set via a single
-        multi-source search, cached and reused across the many per-entity
-        calls made for the same commit pair (instead of a separate
-        shortest-path search per entity per modified entity).
-        """
+        """Get shortest (undirected) distance to the nearest modified entity."""
         if entity_id in modified_entities:
             return 0
 
