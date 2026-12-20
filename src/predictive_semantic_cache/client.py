@@ -17,6 +17,7 @@ from .extractor.feature_extractor import FeatureExtractor
 from .extractor.semantic_modification import compute_source_changed_entities
 from .predictor.predictor import DriftPredictor, positive_class_proba
 from .connectors.base import BaseVectorConnector, SyncResult
+from .embedder.providers import resolve_embedder
 
 logger = logging.getLogger(__name__)
 
@@ -302,8 +303,11 @@ class PredictiveCache:
             from_commit: Base Git commit hash or ref. If None, retrieves the last synced commit from
                          the connector, or falls back to 'HEAD~1'.
             to_commit: Target Git commit hash or ref (default: 'HEAD').
-            embedder: Callable taking a sequence of strings and returning float vectors,
-                      or a SentenceTransformer instance. If None, uses a deterministic fallback.
+            embedder: Provider shorthand (``"openai"``, ``"ollama:nomic-embed-text"``,
+                      ``"huggingface:BAAI/bge-small-en-v1.5"``), a callable taking a
+                      sequence of strings, or an object with ``.encode()`` (e.g.
+                      ``OpenAIEmbedder``, ``SentenceTransformer``). If None, uses a
+                      deterministic fallback.
             cost_per_1k_tokens: Embedding token price in USD for savings reporting.
             avg_tokens_per_entity: Average token estimate per function/class.
 
@@ -346,13 +350,15 @@ class PredictiveCache:
         if stale_entities:
             texts = [ent.source_code for ent in stale_entities]
 
-            if embedder is not None:
-                if callable(embedder):
-                    embeddings = embedder(texts)
-                elif hasattr(embedder, "encode"):
-                    embeddings = embedder.encode(texts)
+            resolved_embedder = resolve_embedder(embedder)
+
+            if resolved_embedder is not None:
+                if callable(resolved_embedder):
+                    embeddings = resolved_embedder(texts)
+                elif hasattr(resolved_embedder, "encode"):
+                    embeddings = resolved_embedder.encode(texts)
                 else:
-                    raise TypeError(f"Unsupported embedder object: {type(embedder)}")
+                    raise TypeError(f"Unsupported embedder object: {type(resolved_embedder)}")
             else:
                 # Deterministic normalized unit-vector fallback
                 embeddings = []

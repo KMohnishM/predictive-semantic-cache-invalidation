@@ -32,6 +32,15 @@ from .connectors import (
     InMemoryVectorConnector,
     ChromaConnector,
     QdrantConnector,
+    PineconeConnector,
+    FAISSConnector,
+    PGVectorConnector,
+    WeaviateConnector,
+)
+from .embedder import (
+    OpenAIEmbedder,
+    OllamaEmbedder,
+    HuggingFaceEmbedder,
 )
 
 __all__ = [
@@ -59,4 +68,11 @@ __all__ = [
     "InMemoryVectorConnector",
     "ChromaConnector",
     "QdrantConnector",
+    "PineconeConnector",
+    "FAISSConnector",
+    "PGVectorConnector",
+    "WeaviateConnector",
+    "OpenAIEmbedder",
+    "OllamaEmbedder",
+    "HuggingFaceEmbedder",
 ]

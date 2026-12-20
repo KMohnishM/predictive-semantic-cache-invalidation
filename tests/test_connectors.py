@@ -10,6 +10,10 @@ from predictive_semantic_cache import (
     InMemoryVectorConnector,
     ChromaConnector,
     QdrantConnector,
+    PineconeConnector,
+    FAISSConnector,
+    PGVectorConnector,
+    WeaviateConnector,
     SyncResult,
 )
 from predictive_semantic_cache.parser.tree_sitter_repo_parser import Entity
@@ -155,3 +159,120 @@ def test_qdrant_connector_with_mock():
 
     connector.set_last_synced_commit("qdrant_commit_2")
     assert mock_client.upsert.called
+
+
+def test_pinecone_connector_with_mock():
+    mock_index = MagicMock()
+    mock_index.describe_index_stats.return_value = {"dimension": 4, "total_vector_count": 2}
+    mock_index.fetch.return_value = {
+        "vectors": {"__psc_last_synced_commit__": {"metadata": {"commit_hash": "pc_c1"}}}
+    }
+    mock_index.query.return_value = {
+        "matches": [
+            {"id": "app.py::main", "score": 0.95, "metadata": {"source_code": "def main(): pass"}}
+        ]
+    }
+
+    connector = PineconeConnector(index=mock_index, namespace="prod")
+    ent = Entity("app.py::main", "function", "app.py", 1, 3, "def main(): pass")
+
+    assert connector.upsert([ent], [[0.1, 0.2, 0.3, 0.4]]) == 1
+    mock_index.upsert.assert_called_once()
+    assert connector.get_last_synced_commit() == "pc_c1"
+    connector.set_last_synced_commit("pc_c2")
+    assert mock_index.upsert.call_count == 2
+    results = connector.query([0.1, 0.2, 0.3, 0.4], top_k=1)
+    assert len(results) == 1 and results[0]["entity_id"] == "app.py::main"
+    assert connector.delete(["app.py::main"]) == 1
+
+
+def test_pgvector_connector_with_mock():
+    mock_conn = MagicMock()
+    mock_cur = MagicMock()
+    mock_conn.cursor.return_value.__enter__.return_value = mock_cur
+    mock_cur.fetchone.side_effect = [("pg_c1",), (1,)]
+    mock_cur.fetchall.return_value = [("app.py::main", 0.91, {"file_path": "app.py"}, "def main(): pass")]
+
+    connector = PGVectorConnector(connection=mock_conn, table_name="psc_entities")
+    ent = Entity("app.py::main", "function", "app.py", 1, 3, "def main(): pass")
+
+    assert connector.upsert([ent], [[0.1, 0.2]]) == 1
+    assert mock_conn.commit.called
+    assert connector.get_last_synced_commit() == "pg_c1"
+    connector.set_last_synced_commit("pg_c2")
+    assert connector.count() == 1
+    results = connector.query([0.1, 0.2], top_k=1)
+    assert results[0]["entity_id"] == "app.py::main"
+    assert connector.delete(["app.py::main"]) >= 1
+
+
+def test_weaviate_connector_with_mock():
+    mock_collection = MagicMock()
+    mock_obj = MagicMock()
+    mock_obj.properties = {"commit_hash": "wv_c1"}
+    mock_collection.query.fetch_object_by_id.return_value = mock_obj
+
+    connector = WeaviateConnector(collection=mock_collection)
+    ent = Entity("app.py::main", "function", "app.py", 1, 3, "def main(): pass")
+
+    assert connector.upsert([ent], [[0.1, 0.2]]) == 1
+    assert mock_collection.data.insert_many.called
+    assert connector.get_last_synced_commit() == "wv_c1"
+    connector.set_last_synced_commit("wv_c2")
+    assert mock_collection.data.insert.called
+    assert connector.delete(["app.py::main"]) == 1
+
+
+def test_faiss_connector_with_fake_faiss(monkeypatch, tmp_path):
+    import sys
+    import types
+    import numpy as np
+
+    class FakeIndexFlatIP:
+        def __init__(self, dim):
+            self.d = dim
+            self.rows = []
+
+        @property
+        def ntotal(self):
+            return len(self.rows)
+
+        def add(self, mat):
+            for row in mat:
+                self.rows.append(row.copy())
+
+        def search(self, q, k):
+            if not self.rows:
+                return np.zeros((1, k), dtype=np.float32), -np.ones((1, k), dtype=np.int64)
+            mat = np.vstack(self.rows)
+            sims = (mat @ q[0]).tolist()
+            ranked = sorted(enumerate(sims), key=lambda x: x[1], reverse=True)[:k]
+            scores = np.array([[s for _, s in ranked]], dtype=np.float32)
+            idxs = np.array([[i for i, _ in ranked]], dtype=np.int64)
+            return scores, idxs
+
+        def reconstruct(self, pos):
+            return self.rows[pos]
+
+    fake_faiss = types.SimpleNamespace(
+        IndexFlatIP=FakeIndexFlatIP,
+        write_index=lambda idx, path: Path(path).write_bytes(b"fake"),
+        read_index=lambda path: FakeIndexFlatIP(3),
+    )
+    monkeypatch.setitem(sys.modules, "faiss", fake_faiss)
+
+    connector = FAISSConnector(dimension=3, index_dir=tmp_path / "faiss_idx")
+    e1 = Entity("a.py::f1", "function", "a.py", 1, 2, "def f1(): pass")
+    e2 = Entity("a.py::f2", "function", "a.py", 3, 4, "def f2(): pass")
+
+    assert connector.upsert([e1, e2], [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]) == 2
+    assert connector.count() == 2
+    res = connector.query([1.0, 0.0, 0.0], top_k=1)
+    assert res[0]["entity_id"] == "a.py::f1"
+
+    connector.set_last_synced_commit("faiss_c1")
+    assert connector.get_last_synced_commit() == "faiss_c1"
+    assert (tmp_path / "faiss_idx" / "psc_meta.json").exists()
+
+    assert connector.delete(["a.py::f1"]) == 1
+    assert connector.count() == 1
